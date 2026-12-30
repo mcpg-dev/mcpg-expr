@@ -146,9 +146,8 @@ impl DynamicValue<String> {
         match self {
             DynamicValue::Literal(s) => Ok(s.clone()),
             DynamicValue::Expression { source, program } => eval_program(program, source, ctx),
-            DynamicValue::Composite { source, .. } => Err(anyhow::anyhow!(
-                "value carries ${{cred://…}} reference(s); resolve it via \
-                 resolve_with_credentials: {source}"
+            DynamicValue::Composite { .. } => Err(anyhow::anyhow!(
+                "it has a ${{cred://…}} reference, which this field does not accept"
             )),
         }
     }
@@ -201,12 +200,46 @@ impl DynamicValue<String> {
 
 /// Evaluate a compiled CEL program against `ctx`, stringifying the result.
 fn eval_program(program: &Program, source: &str, ctx: &ExprContext) -> Result<String> {
-    let cel_ctx = ctx.to_cel_context()?;
+    let cel_ctx = ctx
+        .to_cel_context()
+        .map_err(|_| anyhow::anyhow!("its variables cannot be read"))?;
     let result = program
         .execute(&cel_ctx)
-        .map_err(|e| anyhow::anyhow!("expression evaluation failed: {}", e))
-        .with_context(|| format!("expression: {}", source))?;
-    cel_value_to_string(&result).with_context(|| format!("expression: {}", source))
+        .map_err(|e| anyhow::anyhow!(failure_reason(&e, source, &ctx.arguments)))?;
+    cel_value_to_string(&result)
+}
+
+/// Why an expression failed, in words for the caller of a tool: never its
+/// source, a value, or the text of the CEL library, which quotes values.
+pub fn failure_reason(error: &cel::ExecutionError, source: &str, arguments: &Value) -> String {
+    use cel::ExecutionError as E;
+    match error {
+        E::NoSuchKey(name) if arguments.get(name.as_str()).is_none() && reads(source, name) => {
+            format!("the argument '{name}' is missing")
+        }
+        E::NoSuchKey(_) => "a value that it reads is missing".to_owned(),
+        E::UnexpectedType { .. }
+        | E::UnsupportedTargetType { .. }
+        | E::NotSupportedAsMethod { .. }
+        | E::NoSuchOverload
+        | E::ValuesNotComparable(..)
+        | E::UnsupportedBinaryOperator(..) => {
+            "it does not accept the type of an argument or another value".to_owned()
+        }
+        _ => "it has no result for this call".to_owned(),
+    }
+}
+
+/// Whether `source` reads the argument as a plain `arguments.<name>`.
+fn reads(source: &str, name: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let plain = format!("arguments.{name}");
+    name.chars().all(part)
+        && (1..=64).contains(&name.len())
+        && source.match_indices(&plain).any(|(at, _)| {
+            !source[..at].ends_with(|c| part(c) || c == '.')
+                && !source[at + plain.len()..].starts_with(part)
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -745,9 +778,8 @@ fn cel_value_to_string(value: &CelValue) -> Result<String> {
         CelValue::Float(f) => Ok(format!("{:.2}", f)),
         CelValue::Bool(b) => Ok(b.to_string()),
         CelValue::Null => Ok(String::new()),
-        other => Err(anyhow::anyhow!(
-            "expression must evaluate to a string, number, or boolean, got {:?}",
-            other
+        _ => Err(anyhow::anyhow!(
+            "its result is not a string, a number or a boolean"
         )),
     }
 }
@@ -1073,6 +1105,61 @@ mod tests {
         assert_eq!(dv.resolve(&ctx).unwrap(), "claude-code");
         let dv = DynamicValue::parse("${context.client_version == null ? 'none' : 'set'}").unwrap();
         assert_eq!(dv.resolve(&ctx).unwrap(), "none");
+    }
+
+    #[test]
+    fn a_failure_names_a_plain_argument_and_never_the_source_or_a_value() {
+        let ctx = ExprContext {
+            arguments: serde_json::json!({"n": 1, "key": "in-the-value", "map": {}, "list": []}),
+            context: ExprRequestContext {
+                attributes: [("dept".to_owned(), "in-the-value".to_owned())].into(),
+                ..Default::default()
+            },
+            env: Arc::new([("K".to_owned(), "in-the-value".to_owned())].into()),
+            ..Default::default()
+        };
+        const MISSING: &str = "a value that it reads is missing";
+        const TYPE: &str = "it does not accept the type of an argument or another value";
+        const NONE: &str = "it has no result for this call";
+        for (source, want) in [
+            (
+                "${'in-the-source' + arguments.who}",
+                "the argument 'who' is missing",
+            ),
+            (
+                "in-the-source ${arguments.who}",
+                "the argument 'who' is missing",
+            ),
+            ("${'in-the-source' + arguments.n}", TYPE),
+            ("${env.K + arguments.n}", TYPE),
+            ("${env.K < arguments.n}", TYPE),
+            // A name that is not a plain `arguments.<name>` stays out.
+            ("${arguments['in-the-source']}", MISSING),
+            ("${arguments.map.who}", MISSING),
+            ("${arguments.map[arguments.key]}", MISSING),
+            ("${context.attributes.who}", MISSING),
+            ("${context.attributes[env.K]}", MISSING),
+            ("${env.WHO}", MISSING),
+            // Every other error of the library has one text.
+            ("${duration(env.K)}", NONE),
+            ("${arguments.n / 0}", NONE),
+            ("${arguments.list[7]}", NONE),
+            ("${nothing}", NONE),
+        ] {
+            let err = DynamicValue::<String>::parse(source)
+                .unwrap()
+                .resolve(&ctx)
+                .unwrap_err();
+            assert_eq!(format!("{err:#}"), want, "{source}");
+        }
+        let err = DynamicValue::<String>::parse("${arguments.map}")
+            .unwrap()
+            .resolve(&ctx)
+            .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "its result is not a string, a number or a boolean"
+        );
     }
 
     #[test]
